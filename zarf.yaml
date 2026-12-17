@@ -1,0 +1,18 @@
+apiVersion: zarf.dev/v1beta1
+kind: ZarfPackageConfig
+metadata:
+  name: secure-demo
+  description: Small web app released with signature, SBOM and provenance
+  version: 1.0.0
+  architecture: amd64
+
+components:
+  - name: web
+    manifests:
+      - name: web
+        namespace: secure-demo
+        files:
+          - manifests/app.yaml
+    images:
+      - name: secure-demo:1.0.0
+        source: daemon
