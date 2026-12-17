@@ -1,0 +1,149 @@
+name: Secure release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  ZARF_VERSION: v1.1.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write      # keyless signing
+      attestations: write  # build provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.25"
+          cache: false
+      - uses: zarf-dev/setup-zarf@10e539efed02f75ec39eb8823e22a5c795f492ae # v1.0.1
+        with:
+          version: ${{ env.ZARF_VERSION }}
+      - name: Check that the tag matches the package version
+        run: |
+          version=$(awk '$1 == "version:" {print $2}' zarf.yaml)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Test and build
+        run: |
+          cd app
+          go test ./...
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o ../dist/server .
+          cd ..
+          docker build -t "secure-demo:$VERSION" .
+      - name: Create the package and its SBOM
+        run: zarf package create . --confirm --sbom-out dist/sbom
+      - name: Sign with the workflow's own identity
+        run: |
+          mv zarf-package-secure-demo-amd64-"$VERSION".tar.zst dist/
+          zarf package sign dist/zarf-package-secure-demo-amd64-"$VERSION".tar.zst --keyless --confirm
+      - name: Record build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.zst
+      - name: Collect release files
+        run: |
+          mkdir release
+          cp dist/*.tar.zst release/
+          tar -czf release/sbom.tar.gz -C dist sbom
+          (cd release && sha256sum -- * > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+
+  attack-tests:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: zarf-dev/setup-zarf@10e539efed02f75ec39eb8823e22a5c795f492ae # v1.0.1
+        with:
+          version: ${{ env.ZARF_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - name: Verify, then try to break verification
+        run: bash scripts/attack-tests.sh release/*.tar.zst "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+
+  offline-deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: zarf-dev/setup-zarf@10e539efed02f75ec39eb8823e22a5c795f492ae # v1.0.1
+        with:
+          version: ${{ env.ZARF_VERSION }}
+          download-init-package: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: airgap
+      - name: Disconnect the cluster from the internet
+        run: bash scripts/cut-network.sh airgap-control-plane
+      - name: Verify and deploy the Zarf init package
+        run: |
+          zarf package deploy "$HOME/.zarf-cache/zarf-init-amd64-$ZARF_VERSION.tar.zst" --confirm --verify=always \
+            --certificate-identity "https://github.com/zarf-dev/zarf/.github/workflows/release.yml@refs/tags/$ZARF_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Verify and deploy the app
+        run: |
+          zarf package deploy release/*.tar.zst --confirm --verify=always \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Check that the app answers
+        run: |
+          kubectl -n secure-demo rollout status deployment/web --timeout=3m
+          kubectl -n secure-demo port-forward service/web 8080:8080 &
+          sleep 5
+          curl -fsS http://localhost:8080/health
+          curl -fsS http://localhost:8080/ | grep "${GITHUB_REF_NAME#v}"
+
+  publish:
+    needs: [attack-tests, offline-deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Signed Zarf package, SBOM and checksums. See the README to verify."
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber release/*
+
+  verify-published:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: zarf-dev/setup-zarf@10e539efed02f75ec39eb8823e22a5c795f492ae # v1.0.1
+        with:
+          version: ${{ env.ZARF_VERSION }}
+      - name: Download the published release and verify it as a consumer would
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -D download
+          (cd download && sha256sum -c SHA256SUMS)
+          bash scripts/verify.sh download/*.tar.zst "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+          gh attestation verify download/*.tar.zst -R "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF"
